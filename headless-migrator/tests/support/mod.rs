@@ -233,8 +233,9 @@ impl Connector for MockConnector {
 /// on no test runner's PATH.
 pub struct EchoSigner;
 
+#[async_trait::async_trait]
 impl NonceSigner for EchoSigner {
-    fn sign_nonce(&self, nonce_b64: &str) -> anyhow::Result<String> {
+    async fn sign_nonce(&self, nonce_b64: &str) -> anyhow::Result<String> {
         Ok(format!("signed:{nonce_b64}"))
     }
 }

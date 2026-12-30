@@ -12,12 +12,17 @@
 //! joining (`tryReconnect`), off a locally held agent key; there is no such
 //! state here, so only the 409 can tell us.
 
-use std::process::Command;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::bail;
+use anyhow::{anyhow, Context, Result};
+use base64::Engine;
 use holo_hash::{AgentPubKey, AgentPubKeyB64};
 use holochain_types::prelude::{Timestamp, YamlProperties};
+use lair_keystore_api::ipc_keystore_connect;
+use lair_keystore_api::prelude::Ed25519PubKey;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -71,8 +76,9 @@ pub struct Provision {
 /// passes the challenge's own base64 nonce, and the reconnect passes
 /// `base64(timestamp)`, because the service verifies that one over the
 /// timestamp's raw UTF-8.
-pub trait NonceSigner {
-    fn sign_nonce(&self, nonce_b64: &str) -> Result<String>;
+#[async_trait::async_trait]
+pub trait NonceSigner: Send + Sync {
+    async fn sign_nonce(&self, nonce_b64: &str) -> Result<String>;
 }
 
 /// The production signer: `lair-sign` against the local lair, the same command
@@ -95,30 +101,44 @@ impl LairSigner {
     }
 }
 
+#[async_trait::async_trait]
 impl NonceSigner for LairSigner {
-    fn sign_nonce(&self, nonce_b64: &str) -> Result<String> {
-        let out = Command::new("lair-sign")
-            .arg("--connection-url")
-            .arg(&self.connection_url)
-            .arg("--passphrase")
-            .arg(&self.passphrase)
-            .arg("--pub-key")
-            .arg(&self.pub_key_ed25519_b64)
-            .arg("--data")
-            .arg(nonce_b64)
-            .output()
-            .context("invoking lair-sign (is it on PATH on the droplet?)")?;
-        if !out.status.success() {
-            bail!(
-                "lair-sign failed ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
+    async fn sign_nonce(&self, nonce_b64: &str) -> Result<String> {
+        if nonce_b64.is_empty() {
+            bail!(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "nonce must not be empty",
+            ));
         }
-        Ok(String::from_utf8(out.stdout)
-            .context("lair-sign output was not UTF-8")?
-            .trim()
-            .to_string())
+
+        let url = self.connection_url.parse()?;
+
+        let passphrase_bytes = self.passphrase.as_bytes();
+        let mut locked = sodoken::LockedArray::new(passphrase_bytes.len())?;
+        locked.lock().copy_from_slice(passphrase_bytes);
+        let passphrase = Arc::new(Mutex::new(locked));
+
+        let client = ipc_keystore_connect(url, passphrase.clone()).await?;
+
+        let pub_key_bytes =
+            base64::engine::general_purpose::STANDARD.decode(&self.pub_key_ed25519_b64)?;
+        if pub_key_bytes.len() != 32 {
+            bail!(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("pub key must be 32 bytes, got {}", pub_key_bytes.len())
+            ));
+        }
+        let mut key_arr = [0u8; 32];
+        key_arr.copy_from_slice(&pub_key_bytes);
+        let pub_key = Ed25519PubKey::from(key_arr);
+
+        let data_bytes = base64::engine::general_purpose::STANDARD.decode(nonce_b64)?;
+        let data: Arc<[u8]> = data_bytes.into();
+
+        let sig = client.sign_by_pub_key(pub_key, None, data).await?;
+        let sig_base64 = base64::engine::general_purpose::STANDARD.encode(*sig);
+
+        Ok(sig_base64)
     }
 }
 
@@ -392,7 +412,10 @@ async fn session_from_join(
                 .map_err(JoinError::Permanent)?;
             // Retryable on purpose, unlike its neighbours: this is the local
             // lair, which the droplet may still be bringing up.
-            let signature = signer.sign_nonce(nonce).map_err(JoinError::Transient)?;
+            let signature = signer
+                .sign_nonce(nonce)
+                .await
+                .map_err(JoinError::Transient)?;
 
             let verify: VerifyResponse = send_json(
                 client
@@ -471,6 +494,7 @@ async fn reconnect_session(
     let timestamp = reconnect_timestamp();
     let signature = signer
         .sign_nonce(&base64_of(timestamp.as_bytes()))
+        .await
         .map_err(JoinError::Transient)?;
 
     let reconnected: ReconnectResponse = send_json(
@@ -554,7 +578,10 @@ pub fn http_client() -> Result<reqwest::Client> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::bail;
     use holochain_types::prelude::SerializedBytes;
+    use lair_keystore::dependencies::lair_keystore_api::config::LairServerConfigInner;
+    use sodoken::sign::verify_detached;
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -564,8 +591,9 @@ mod tests {
     }
 
     struct NeverCalledSigner;
+    #[async_trait::async_trait]
     impl NonceSigner for NeverCalledSigner {
-        fn sign_nonce(&self, _nonce_b64: &str) -> Result<String> {
+        async fn sign_nonce(&self, _nonce_b64: &str) -> Result<String> {
             unreachable!("an already-ready join issues no challenge to sign")
         }
     }
@@ -573,8 +601,9 @@ mod tests {
     /// Derives the signature from the nonce, so a test can assert WHICH nonce
     /// was signed without a keystore.
     struct EchoSigner;
+    #[async_trait::async_trait]
     impl NonceSigner for EchoSigner {
-        fn sign_nonce(&self, nonce_b64: &str) -> Result<String> {
+        async fn sign_nonce(&self, nonce_b64: &str) -> Result<String> {
             Ok(format!("signed:{nonce_b64}"))
         }
     }
@@ -1198,8 +1227,9 @@ mod tests {
     #[tokio::test]
     async fn a_signer_that_cannot_reach_lair_yet_stays_transient() {
         struct FailingSigner;
+        #[async_trait::async_trait]
         impl NonceSigner for FailingSigner {
-            fn sign_nonce(&self, _nonce_b64: &str) -> Result<String> {
+            async fn sign_nonce(&self, _nonce_b64: &str) -> Result<String> {
                 bail!("lair-sign failed (exit status: 1): connection refused")
             }
         }
@@ -1383,5 +1413,66 @@ mod tests {
             "an empty properties map encodes as msgpack 0x80 — the same bytes the \
              TS installer's `{{}}` produces"
         );
+    }
+
+    #[tokio::test]
+    async fn lair_sign_a_nonce_rejects_empty_nonce() {
+        let agent_key = AgentPubKey::from_raw_32(vec![0; 32]);
+        let connection_url = "".to_string();
+        let passphrase = "passphrase".to_string();
+        let signer = LairSigner::new(&agent_key, connection_url, passphrase);
+        let err = signer
+            .sign_nonce("")
+            .await
+            .unwrap_err()
+            .downcast::<std::io::Error>()
+            .unwrap();
+        assert!(err.kind() == std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("nonce must not be empty"),
+            "unexpeced error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lair_sign_a_nonce() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let passphrase = Arc::new(Mutex::new(sodoken::LockedArray::from(
+            b"passphrase".to_vec(),
+        )));
+        let lair_config = LairServerConfigInner::new(tmp_dir.path(), passphrase.clone())
+            .await
+            .unwrap();
+        let mut lair_keystore =
+            lair_keystore::server::StandaloneServer::new(Arc::new(lair_config.clone()))
+                .await
+                .unwrap();
+        lair_keystore.run(passphrase.clone()).await.unwrap();
+
+        let seed = lair_keystore
+            .store()
+            .await
+            .unwrap()
+            .new_seed("test".into(), false)
+            .await
+            .unwrap();
+
+        let agent_key = AgentPubKey::from_raw_32(seed.ed25519_pub_key.to_vec());
+        let connection_url = lair_config.connection_url.to_string();
+        let passphrase = "passphrase".to_string();
+        let signer = LairSigner::new(&agent_key, connection_url, passphrase);
+        let nonce = base64::engine::general_purpose::STANDARD.encode("nonce");
+        let signature = signer.sign_nonce(&nonce).await.unwrap();
+
+        let signature_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&signature)
+            .unwrap();
+        let mut message_to_verify = [0u8; 64];
+        message_to_verify.copy_from_slice(&signature_bytes);
+        assert!(verify_detached(
+            &message_to_verify,
+            "nonce".as_bytes(),
+            &seed.ed25519_pub_key
+        ));
     }
 }
