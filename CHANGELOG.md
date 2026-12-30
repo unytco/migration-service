@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
+- Refactor: Call Lair directly through IPC instead of invoking a CLI that calls Lair.
+
 ## [0.4.0] - 2026-10-15
 
 ### Changed
